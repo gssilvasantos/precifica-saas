@@ -33,4 +33,6 @@ precisa ser executada.
 
 ## Índice
 
-*(vazio — o primeiro runbook entra aqui)*
+- [`olist-v3-sync.md`](./olist-v3-sync.md) — sync do Olist pela API v3, falhas e retomada.
+- [`backup-postgres.md`](./backup-postgres.md) — backup/restore do Postgres da VPS.
+- [`api-postgres-indisponivel.md`](./api-postgres-indisponivel.md) — API ou Postgres fora do ar na VPS.
