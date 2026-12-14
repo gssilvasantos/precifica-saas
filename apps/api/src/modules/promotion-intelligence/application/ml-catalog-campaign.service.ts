@@ -215,7 +215,12 @@ export class MlCatalogCampaignService {
           `fetchCatalogListingSummaries falhou com 401 para tenant ${tenantId} apesar do token "válido" — forçando refresh e tentando 1x a mais.`,
         );
         try {
-          const freshToken = await this.connections.forceRefreshAccessToken(tenantId);
+          // Revisão 14/12/2026 (modelo superior) — passa o token QUE FOI
+          // REJEITADO, não só o tenantId: se outra chamada concorrente (outra
+          // requisição que também levou 401 ao mesmo tempo) já renovou nesse
+          // meio-tempo, forceRefreshAccessToken percebe que o token gravado
+          // já mudou e devolve ele direto, sem bater no ML de novo.
+          const freshToken = await this.connections.forceRefreshAccessToken(tenantId, accessToken);
           return await this.client.fetchCatalogListingSummaries(ids, freshToken);
         } catch (retryError) {
           // Revisão 14/12/2026 (modelo superior): a 1ª tentativa já alertava

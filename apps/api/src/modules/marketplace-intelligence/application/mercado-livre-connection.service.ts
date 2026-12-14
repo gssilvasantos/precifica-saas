@@ -48,6 +48,16 @@ export class MercadoLivreConnectionService implements AuthStrategy {
 
   private readonly logger = new Logger(MercadoLivreConnectionService.name);
 
+  // Incidente 14/12/2026 — renovação single-flight por tenant: o refresh_token
+  // do Mercado Livre é de uso único. Sem isto, N chamadas concorrentes de
+  // getValidAccessToken/forceRefreshAccessToken para o MESMO tenant (várias
+  // requisições HTTP dependentes do ML disparadas ao mesmo tempo) cada uma
+  // dispara seu próprio refresh em paralelo — só uma "vence" de verdade no ML,
+  // as demais colidem e podem deixar gravado um token que o ML já invalidou.
+  // Mesmo padrão já usado em OlistV3ConnectionService (erp-integration), que
+  // tem o mesmo problema com o refresh_token do Olist.
+  private readonly refreshing = new Map<string, Promise<string>>();
+
   constructor(
     @Inject(MERCADO_LIVRE_CONNECTION_REPOSITORY) private readonly connections: MercadoLivreConnectionRepository,
     private readonly credentials: CredentialEncryptionService,
@@ -110,7 +120,10 @@ export class MercadoLivreConnectionService implements AuthStrategy {
       return this.credentials.decrypt(existing.accessTokenEnc);
     }
 
-    return this.refreshAndPersist(tenantId, existing);
+    return this.refreshSingleFlight(
+      tenantId,
+      (fresh) => fresh.expiresAt.getTime() - Date.now() <= REFRESH_SAFETY_MARGIN_MS,
+    );
   }
 
   // Incidente 14/12/2026 — fetchCatalogListingSummaries (multiget de
@@ -118,24 +131,53 @@ export class MercadoLivreConnectionService implements AuthStrategy {
   // próprio relógio de expiração (ver REFRESH_SAFETY_MARGIN_MS): o ML pode
   // invalidar um access_token antes do expiresAt que ele mesmo informou
   // (ex.: revogação manual, troca de senha do vendedor). Quem chama decide
-  // o retry (ver MercadoLivreAuthError em mercado-livre-api.client.ts);
-  // esta é a única rota que IGNORA a margem de segurança e força uma
-  // renovação de verdade — nunca usada no caminho feliz, só nesse catch.
-  async forceRefreshAccessToken(tenantId: string): Promise<string> {
-    const existing = await this.connections.findByTenant(tenantId);
-    if (!existing || !existing.isActive) {
-      throw new NotFoundException(`Tenant ${tenantId} não tem conexão ativa com o Mercado Livre.`);
-    }
-    return this.refreshAndPersist(tenantId, existing);
+  // o retry (ver MercadoLivreAuthError em mercado-livre-api.client.ts).
+  //
+  // `rejectedAccessToken` é o access_token que levou o 401 — não o tempo.
+  // Comparamos contra o que está gravado AGORA (dentro do single-flight,
+  // releitura fresca): se outra chamada concorrente já renovou entre o
+  // momento do 401 e esta chamada, o token gravado já é diferente do
+  // rejeitado, e devolvemos ele sem bater no ML de novo. Só chamamos o ML
+  // quando o gravado ainda é exatamente o que foi rejeitado.
+  async forceRefreshAccessToken(tenantId: string, rejectedAccessToken: string): Promise<string> {
+    return this.refreshSingleFlight(
+      tenantId,
+      (fresh) => this.credentials.decrypt(fresh.accessTokenEnc) === rejectedAccessToken,
+    );
   }
 
-  private async refreshAndPersist(tenantId: string, existing: MercadoLivreConnectionRecord): Promise<string> {
+  // Ponto único de renovação: tanto o caminho por tempo (getValidAccessToken)
+  // quanto o caminho por token rejeitado (forceRefreshAccessToken) passam por
+  // aqui. `shouldRefresh` decide, com dados FRESCOS (relidos agora, nunca o
+  // `existing` que o chamador capturou antes de entrar no single-flight), se
+  // vale a pena mesmo chamar o Mercado Livre ou se outra chamada concorrente
+  // já resolveu isso.
+  private refreshSingleFlight(tenantId: string, shouldRefresh: (fresh: MercadoLivreConnectionRecord) => boolean): Promise<string> {
+    const inFlight = this.refreshing.get(tenantId);
+    if (inFlight) return inFlight;
+
+    const run = this.refreshNow(tenantId, shouldRefresh).finally(() => {
+      this.refreshing.delete(tenantId);
+    });
+    this.refreshing.set(tenantId, run);
+    return run;
+  }
+
+  private async refreshNow(tenantId: string, shouldRefresh: (fresh: MercadoLivreConnectionRecord) => boolean): Promise<string> {
+    const fresh = await this.connections.findByTenant(tenantId);
+    if (!fresh || !fresh.isActive) {
+      throw new NotFoundException(`Tenant ${tenantId} não tem conexão ativa com o Mercado Livre.`);
+    }
+    if (!shouldRefresh(fresh)) {
+      return this.credentials.decrypt(fresh.accessTokenEnc);
+    }
+
     this.logger.log(`Renovando access token do tenant ${tenantId} (Mercado Livre) automaticamente.`);
     try {
       const refreshed = await this.client.refreshAccessToken(
         this.requireEnv('MERCADO_LIVRE_CLIENT_ID'),
         this.requireEnv('MERCADO_LIVRE_CLIENT_SECRET'),
-        this.credentials.decrypt(existing.refreshTokenEnc),
+        this.credentials.decrypt(fresh.refreshTokenEnc),
       );
       await this.persistToken(tenantId, refreshed);
       return refreshed.access_token;
@@ -143,11 +185,13 @@ export class MercadoLivreConnectionService implements AuthStrategy {
       // Alerta ERROR (não WARNING): a partir daqui o tenant fica sem acesso
       // válido ao Mercado Livre até alguém intervir (token não renova
       // sozinho de novo se o refresh_token em si foi revogado/expirou).
+      // Fica dentro do single-flight de propósito: dispara 1 alerta por
+      // falha real, não 1 por chamador que estava só aguardando.
       this.alerts.emitAlert({
         source: 'MercadoLivreConnectionService',
         severity: 'ERROR',
         message: `Falha ao renovar token de acesso do Mercado Livre para tenant ${tenantId}`,
-        context: { tenantId, expiresAt: existing.expiresAt.toISOString(), error: (error as Error).message },
+        context: { tenantId, expiresAt: fresh.expiresAt.toISOString(), error: (error as Error).message },
       });
       throw error;
     }

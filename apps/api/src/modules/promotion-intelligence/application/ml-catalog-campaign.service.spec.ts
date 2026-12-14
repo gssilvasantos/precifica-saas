@@ -267,7 +267,7 @@ describe('MlCatalogCampaignService.listCatalogItems', () => {
     const result = await service.listCatalogItems('tenant-1', { offset: 0, limit: 10 });
 
     expect(result.items).toHaveLength(1);
-    expect(connections.forceRefreshAccessToken).toHaveBeenCalledWith('tenant-1');
+    expect(connections.forceRefreshAccessToken).toHaveBeenCalledWith('tenant-1', 'token');
     expect(client.fetchCatalogListingSummaries).toHaveBeenCalledTimes(2);
     expect(client.fetchCatalogListingSummaries).toHaveBeenNthCalledWith(2, ['MLB1'], 'token-novo');
     expect(alerts.emitAlert).not.toHaveBeenCalled();
@@ -297,7 +297,7 @@ describe('MlCatalogCampaignService.listCatalogItems', () => {
 
     await expect(service.listCatalogItems('tenant-1', { offset: 0, limit: 10 })).rejects.toBeInstanceOf(MercadoLivrePolicyBlockedError);
 
-    expect(connections.forceRefreshAccessToken).toHaveBeenCalledWith('tenant-1');
+    expect(connections.forceRefreshAccessToken).toHaveBeenCalledWith('tenant-1', 'token');
     expect(client.fetchCatalogListingSummaries).toHaveBeenCalledTimes(2);
     expect(alerts.emitAlert).toHaveBeenCalledWith(
       expect.objectContaining({

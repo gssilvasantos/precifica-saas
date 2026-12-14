@@ -764,11 +764,20 @@ export class MercadoLivreApiClient {
   }
 
   private async postOAuthToken(params: Record<string, string>): Promise<MlOAuthTokenResponse> {
-    const response = await this.request(`${BASE_URL}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: new URLSearchParams(params).toString(),
-    });
+    // Incidente 14/12/2026 — code e refresh_token são de uso único no ML. Um
+    // timeout aqui pode significar que o ML já processou a troca/renovação do
+    // outro lado antes de a resposta chegar; retentar com o MESMO valor numa
+    // suposta falha de timeout gera um invalid_grant (ou pior, um 2º token
+    // válido que briga com o 1º). Deixa só o retry de rate limit (429) ligado.
+    const response = await this.request(
+      `${BASE_URL}/oauth/token`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: new URLSearchParams(params).toString(),
+      },
+      { retryOnTimeout: false },
+    );
     if (!response.ok) {
       const body = await response.text().catch(() => '');
       throw new Error(`Mercado Livre /oauth/token retornou HTTP ${response.status}: ${body}`);
