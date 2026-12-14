@@ -1,5 +1,13 @@
 # Deploy da versão Demo — Render + Supabase + Cloudflare R2
 
+> **SUBSTITUÍDO para o que está em produção hoje.** Confirmado em 14/12/2026 por inspeção
+> direta: a API e o Postgres de produção rodam num VPS único (Hostinger), não mais no Render
+> com Supabase — ver `docs/decisions/0011-migracao-render-supabase-para-vps.md` e
+> `docs/deploy-vps.md` para a topologia real atual. Este documento fica como histórico do
+> primeiro deploy gerenciado (Render+Supabase+R2); não assuma que algo aqui ainda reflete
+> produção sem conferir no documento novo. O storage em R2 (seção 3) é a única parte que
+> permanece válida sem mudança.
+
 Este documento cobre a subida da primeira versão real (Demo) do Kyneti para infraestrutura gerenciada. Segue a mesma disciplina de honestidade do resto do projeto: nada aqui foi executado a partir deste ambiente de desenvolvimento — os comandos de Prisma/Supabase precisam rodar de uma máquina (ou pipeline de build do Render) com rede real liberada, porque o acesso ao binário do engine do Prisma está bloqueado neste sandbox (confirmado repetidamente ao longo do projeto).
 
 Escopo deste documento, em 4 passos (pedido do usuário). **Passos 1, 2, 3 e 4 concluídos.**

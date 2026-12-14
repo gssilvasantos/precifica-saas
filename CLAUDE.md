@@ -13,7 +13,7 @@ Instruções detalhadas moram em `.claude/skills/product-engineering-studio/`,
 | **Produto** | **Kyneti** (`kyneti.com.br`, API em `api.kyneti.com.br`) |
 | **Repositório / código legado** | `precifica-saas`, pacotes `@precifica/api` e `@precifica/web` |
 | **Natureza** | SaaS multi-tenant B2B |
-| **Estágio** | Demo/beta em produção — infra real (Render + Supabase + Cloudflare R2), com contas de cliente reais e integrações conectadas. Não é MVP local. |
+| **Estágio** | Demo/beta em produção — infra real (VPS único na Hostinger, Docker + Caddy + Cloudflare R2 para storage; ver `docs/decisions/0011-migracao-render-supabase-para-vps.md` — substitui a topologia original Render+Supabase), com contas de cliente reais e integrações conectadas. Não é MVP local. |
 | **Propósito (comprovado no repositório)** | Plataforma de inteligência para vendedores de marketplace: precificação/margem, pedidos multicanal, catálogo via ERP, concorrência, ads, fiscal, logística e financeiro. |
 | **Público (comprovado)** | Sellers/lojistas que vendem em Mercado Livre, Shopee, Nuvemshop e operam ERP Olist/Tiny. Segmentação formal de mercado: **a definir**. |
 
@@ -109,9 +109,20 @@ Shopee (Open Platform, HMAC) · Cloudflare R2 (S3-compatible) · Anthropic API (
 
 ### Infraestrutura
 
-Render (API) + Supabase Postgres (pooled 6543 / direct 5432) + Cloudflare R2 + frontend estático.
-**Não há IaC, Dockerfile de produção nem CI versionados** — o deploy é manual, descrito em
-`docs/deploy-render-supabase-r2.md`.
+**Produção migrou de Render+Supabase para VPS único (Hostinger)** — confirmado por inspeção
+direta em 14/12/2026. `kyneti-api` e `kyneti-postgres` (Postgres 18) rodam como containers
+Docker na mesma VPS, atrás de Caddy nativo (TLS + reverse proxy, não containerizado) servindo
+`api.kyneti.com.br`. Storage de arquivo continua em Cloudflare R2 (`STORAGE_DRIVER=r2`), não
+migrado. Ver `docs/deploy-vps.md` (topologia real, o que falta documentar sobre o processo de
+deploy) e `docs/decisions/0011-migracao-render-supabase-para-vps.md` (a decisão).
+`docs/deploy-render-supabase-r2.md` fica como histórico da topologia anterior — **não reflete
+produção atual**.
+**Não há IaC, Dockerfile de produção nem CI versionados** no fluxo da VPS — o deploy é manual
+(comando exato ainda não documentado, ver `docs/deploy-vps.md`).
+
+**Backup:** rotina diária automatizada do Postgres (systemd timer, 03:17 UTC) implementada em
+14/12/2026 — ver `docs/runbooks/backup-postgres.md`. Upload externo (R2) e dead man's switch de
+alerta ainda são pendências do Gui (gaps conhecidos, documentados no runbook).
 
 ---
 
