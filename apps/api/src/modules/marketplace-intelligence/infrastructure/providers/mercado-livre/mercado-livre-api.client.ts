@@ -6,6 +6,28 @@ import { isRateLimitError, isTimeoutError, withRetry } from '../../../../../shar
 const BASE_URL = 'https://api.mercadolibre.com';
 const SITE_ID = 'MLB'; // Brasil
 
+// Incidente 14/12/2026 — o multiget de /items (fetchCatalogListingSummaries)
+// vinha devolvendo um `Error` genérico tanto para 401 (token inválido/
+// expirado, recuperável com um refresh) quanto para 403 PolicyAgent
+// (bloqueio de política do ML, nenhum refresh resolve — ver comentário de
+// DEFAULT_HEADERS acima). Sem distinguir os dois, quem chama não sabia se
+// valia a pena tentar de novo. Dois erros tipados: o chamador decide a
+// estratégia (retry com token novo vs. parar e alertar) pelo `instanceof`,
+// nunca fazendo `string.includes` na mensagem.
+export class MercadoLivreAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MercadoLivreAuthError';
+  }
+}
+
+export class MercadoLivrePolicyBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MercadoLivrePolicyBlockedError';
+  }
+}
+
 export interface MlCategory {
   id: string;
   name: string;
@@ -1382,7 +1404,26 @@ export class MercadoLivreApiClient {
         '&attributes=id,title,price,status,available_quantity,catalog_listing,catalog_product_id,seller_custom_field,attributes';
       const response = await this.request(url, { headers: { Authorization: `Bearer ${accessToken}` } });
       if (!response.ok) {
-        throw new Error(`Mercado Livre /items (multiget) retornou HTTP ${response.status} para o lote iniciando em ${batchIds[0]}`);
+        // Revisão 14/12/2026 (modelo superior): o formato real do corpo de
+        // erro do ML para PolicyAgent não está documentado neste repo —
+        // relatos públicos indicam `code: "PA_UNAUTHORIZED_RESULT_FROM_POLICIES"`
+        // além de (ou no lugar de) `blocked_by`/`error`. Checamos os quatro
+        // campos contra a regex: se o ML mudar o shape e nenhum bater, cai
+        // no Error genérico abaixo — falha segura, nunca finge sucesso.
+        const body = (await response.json().catch(() => ({}))) as {
+          code?: string;
+          error?: string;
+          message?: string;
+          blocked_by?: string;
+        };
+        const mlCode = body.code ?? body.blocked_by ?? body.error ?? 'unknown';
+        if (response.status === 401) {
+          throw new MercadoLivreAuthError(`multiget 401 (${mlCode}) para o lote iniciando em ${batchIds[0]}`);
+        }
+        if (response.status === 403 && /PolicyAgent|PA_UNAUTHORIZED/i.test(`${body.code ?? ''} ${body.blocked_by ?? ''} ${body.error ?? ''} ${body.message ?? ''}`)) {
+          throw new MercadoLivrePolicyBlockedError(`multiget bloqueado por política do ML (lote iniciando em ${batchIds[0]}): ${mlCode}`);
+        }
+        throw new Error(`Mercado Livre /items (multiget) retornou HTTP ${response.status} (${mlCode}) para o lote iniciando em ${batchIds[0]}`);
       }
       const data = (await response.json()) as {
         code: number;

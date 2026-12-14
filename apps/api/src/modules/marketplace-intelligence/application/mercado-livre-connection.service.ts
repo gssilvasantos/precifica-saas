@@ -4,6 +4,7 @@ import { CredentialEncryptionService } from '../../../shared/security/credential
 import { MercadoLivreApiClient, MlOAuthTokenResponse } from '../infrastructure/providers/mercado-livre/mercado-livre-api.client';
 import {
   MERCADO_LIVRE_CONNECTION_REPOSITORY,
+  MercadoLivreConnectionRecord,
   MercadoLivreConnectionRepository,
 } from './ports/mercado-livre-connection-repository.port';
 import { ALERT_SERVICE, AlertService } from '../../../shared/observability/ports/alert-service.port';
@@ -109,9 +110,27 @@ export class MercadoLivreConnectionService implements AuthStrategy {
       return this.credentials.decrypt(existing.accessTokenEnc);
     }
 
-    this.logger.log(
-      `Access token do tenant ${tenantId} (Mercado Livre) ${msUntilExpiry <= 0 ? 'expirado' : 'perto de expirar'} — renovando automaticamente.`,
-    );
+    return this.refreshAndPersist(tenantId, existing);
+  }
+
+  // Incidente 14/12/2026 — fetchCatalogListingSummaries (multiget de
+  // /items) pode devolver 401 mesmo com o token "válido" pelo nosso
+  // próprio relógio de expiração (ver REFRESH_SAFETY_MARGIN_MS): o ML pode
+  // invalidar um access_token antes do expiresAt que ele mesmo informou
+  // (ex.: revogação manual, troca de senha do vendedor). Quem chama decide
+  // o retry (ver MercadoLivreAuthError em mercado-livre-api.client.ts);
+  // esta é a única rota que IGNORA a margem de segurança e força uma
+  // renovação de verdade — nunca usada no caminho feliz, só nesse catch.
+  async forceRefreshAccessToken(tenantId: string): Promise<string> {
+    const existing = await this.connections.findByTenant(tenantId);
+    if (!existing || !existing.isActive) {
+      throw new NotFoundException(`Tenant ${tenantId} não tem conexão ativa com o Mercado Livre.`);
+    }
+    return this.refreshAndPersist(tenantId, existing);
+  }
+
+  private async refreshAndPersist(tenantId: string, existing: MercadoLivreConnectionRecord): Promise<string> {
+    this.logger.log(`Renovando access token do tenant ${tenantId} (Mercado Livre) automaticamente.`);
     try {
       const refreshed = await this.client.refreshAccessToken(
         this.requireEnv('MERCADO_LIVRE_CLIENT_ID'),

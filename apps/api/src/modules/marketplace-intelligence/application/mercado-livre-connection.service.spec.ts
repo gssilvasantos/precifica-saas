@@ -217,6 +217,46 @@ describe('MercadoLivreConnectionService', () => {
     });
   });
 
+  // Incidente 14/12/2026 — fetchCatalogListingSummaries pode receber 401 do
+  // ML mesmo com um token que getValidAccessToken considera "válido" (ver
+  // comentário de REFRESH_SAFETY_MARGIN_MS). forceRefreshAccessToken é a
+  // única rota que IGNORA essa margem e renova de verdade.
+  describe('forceRefreshAccessToken', () => {
+    it('sem conexão ativa: lança NotFoundException', async () => {
+      const { service } = buildService(null);
+      await expect(service.forceRefreshAccessToken('tenant-1')).rejects.toThrow(NotFoundException);
+    });
+
+    it('renova mesmo com o token bem dentro da margem de segurança (ignora expiresAt)', async () => {
+      const { service, connections, client, credentials } = buildService(null);
+      const record = buildRecord({
+        refreshTokenEnc: credentials.encrypt('refresh-valido'),
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000), // 1h no futuro — bem dentro da margem
+      });
+      connections.findByTenant.mockResolvedValue(record);
+      client.refreshAccessToken.mockResolvedValue(buildTokenResponse({ access_token: 'forcado-123' }));
+
+      const token = await service.forceRefreshAccessToken('tenant-1');
+
+      expect(client.refreshAccessToken).toHaveBeenCalledWith('client-id-123', 'client-secret-456', 'refresh-valido');
+      expect(token).toBe('forcado-123');
+      expect(connections.upsert).toHaveBeenCalledWith('tenant-1', expect.objectContaining({ sellerId: '999' }));
+    });
+
+    it('falha no refresh: emite o mesmo alerta técnico ERROR e relança o erro original', async () => {
+      const { service, connections, client, credentials, alerts } = buildService(null);
+      const record = buildRecord({ refreshTokenEnc: credentials.encrypt('refresh-valido') });
+      connections.findByTenant.mockResolvedValue(record);
+      client.refreshAccessToken.mockRejectedValue(new Error('refresh_token revogado pelo Mercado Livre'));
+
+      await expect(service.forceRefreshAccessToken('tenant-1')).rejects.toThrow('refresh_token revogado pelo Mercado Livre');
+
+      expect(alerts.emitAlert).toHaveBeenCalledWith(
+        expect.objectContaining({ source: 'MercadoLivreConnectionService', severity: 'ERROR', context: expect.objectContaining({ tenantId: 'tenant-1' }) }),
+      );
+    });
+  });
+
   describe('disconnect / getStatus / listActiveTenantIds', () => {
     it('disconnect sem conexão existente: lança NotFoundException', async () => {
       const { service } = buildService(null);

@@ -6,6 +6,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { PRODUCT_CATALOG_READER, TAX_RATE_RESOLVER } from '../../../shared/contracts/tokens';
@@ -13,11 +14,14 @@ import { ProductCatalogReader } from '../../../shared/contracts/product-catalog-
 import { TaxRateResolver } from '../../../shared/contracts/tax-rate-resolver.port';
 import {
   MercadoLivreApiClient,
+  MercadoLivreAuthError,
+  MercadoLivrePolicyBlockedError,
   MlCatalogListingSummary,
   MlItemPricingContext,
   MlItemPromotion,
 } from '../../marketplace-intelligence/infrastructure/providers/mercado-livre/mercado-livre-api.client';
 import { MercadoLivreConnectionService } from '../../marketplace-intelligence/application/mercado-livre-connection.service';
+import { ALERT_SERVICE, AlertService } from '../../../shared/observability/ports/alert-service.port';
 import {
   BuyBoxStatus,
   CampaignOption,
@@ -133,6 +137,7 @@ export class MlCatalogCampaignService {
     @Inject(TAX_RATE_RESOLVER) private readonly taxRates: TaxRateResolver,
     private readonly client: MercadoLivreApiClient,
     private readonly connections: MercadoLivreConnectionService,
+    @Inject(ALERT_SERVICE) private readonly alerts: AlertService,
   ) {}
 
   async plan(tenantId: string, itemId: string, options: PlanOptions = {}): Promise<ItemCampaignPlanResponse> {
@@ -183,11 +188,65 @@ export class MlCatalogCampaignService {
       if (alternative && alternative !== sellerId) ids = await this.client.fetchSellerItemIds(alternative, accessToken);
     }
 
-    const summaries = await this.client.fetchCatalogListingSummaries(ids, accessToken);
+    const summaries = await this.fetchCatalogSummariesResilient(tenantId, ids, accessToken);
     const catalog = summaries
       .filter((s) => s.isCatalogListing && s.status === 'active')
       .sort((a, b) => a.id.localeCompare(b.id));
     return { total: catalog.length, offset, limit, items: catalog.slice(offset, offset + limit) };
+  }
+
+  // Incidente 14/12/2026 — o multiget de catálogo (fetchCatalogListingSummaries)
+  // pode falhar por dois motivos bem diferentes, agora distinguidos por tipo
+  // (ver MercadoLivreAuthError/MercadoLivrePolicyBlockedError no client):
+  //   - 401 (token inválido apesar de "válido" pelo nosso relógio): força um
+  //     refresh de verdade e tenta UMA vez a mais com o token novo.
+  //   - 403 PolicyAgent (bloqueio de política do ML): nenhum retry ajuda —
+  //     alerta e devolve 503 pro chamador, sem tentar de novo.
+  private async fetchCatalogSummariesResilient(
+    tenantId: string,
+    ids: string[],
+    accessToken: string,
+  ): Promise<MlCatalogListingSummary[]> {
+    try {
+      return await this.client.fetchCatalogListingSummaries(ids, accessToken);
+    } catch (error) {
+      if (error instanceof MercadoLivreAuthError) {
+        this.logger.warn(
+          `fetchCatalogListingSummaries falhou com 401 para tenant ${tenantId} apesar do token "válido" — forçando refresh e tentando 1x a mais.`,
+        );
+        try {
+          const freshToken = await this.connections.forceRefreshAccessToken(tenantId);
+          return await this.client.fetchCatalogListingSummaries(ids, freshToken);
+        } catch (retryError) {
+          // Revisão 14/12/2026 (modelo superior): a 1ª tentativa já alertava
+          // via forceRefreshAccessToken SÓ quando o refresh em si falhava; se
+          // o refresh funcionar mas a 2ª chamada ao ML falhar de novo (outro
+          // 401, PolicyAgent, timeout, etc.), isso ficava sem alerta nenhum —
+          // regra do projeto é falha de integração SEMPRE emitir AlertService.
+          this.alerts.emitAlert({
+            source: 'MlCatalogCampaignService',
+            severity: 'ERROR',
+            message: `Mercado Livre voltou a falhar no multiget de catálogo para tenant ${tenantId} mesmo após renovar o token`,
+            context: { tenantId, error: (retryError as Error).message },
+          });
+          throw retryError;
+        }
+      }
+      if (error instanceof MercadoLivrePolicyBlockedError) {
+        this.alerts.emitAlert({
+          source: 'MlCatalogCampaignService',
+          severity: 'ERROR',
+          message: `Mercado Livre bloqueou o multiget de catálogo por política (PolicyAgent) para tenant ${tenantId}`,
+          context: { tenantId, error: error.message },
+        });
+        throw new ServiceUnavailableException({
+          code: 'ML_POLICY_BLOCKED',
+          message: 'O Mercado Livre recusou o acesso a estes anúncios por política de segurança dele (PolicyAgent).',
+          acao: 'Tente novamente mais tarde; se persistir, contate o suporte Kyneti.',
+        });
+      }
+      throw error;
+    }
   }
 
   async join(

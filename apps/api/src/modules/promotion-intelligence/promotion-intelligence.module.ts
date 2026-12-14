@@ -19,6 +19,10 @@ import { MarketplaceIntelligenceModule } from '../marketplace-intelligence/marke
 import { LogisticsFulfillmentModule } from '../logistics-fulfillment/logistics-fulfillment.module';
 // Alíquota por produto para o planejador Buy Box + Campanhas (07/10/2026).
 import { TaxIntelligenceModule } from '../tax-intelligence/public-api';
+// ALERT_SERVICE para MlCatalogCampaignService (incidente 14/12/2026,
+// bloqueio PolicyAgent do ML) — MarketplaceIntelligenceModule importa
+// ObservabilityModule mas não o reexporta, então precisa vir direto daqui.
+import { ObservabilityModule } from '../../shared/observability/observability.module';
 
 // "Motor de Cálculo de Margem" para promoções (Sprint 26) — ver
 // docs/promotion-intelligence-architecture.md. Bounded context PRÓPRIO:
@@ -33,7 +37,7 @@ import { TaxIntelligenceModule } from '../tax-intelligence/public-api';
 // dois aqui criaria duas fontes da verdade divergentes. Sem dependência
 // circular: nenhum dos três módulos importados conhece este de volta.
 @Module({
-  imports: [CatalogModule, MarketplaceIntelligenceModule, LogisticsFulfillmentModule, TaxIntelligenceModule],
+  imports: [CatalogModule, MarketplaceIntelligenceModule, LogisticsFulfillmentModule, TaxIntelligenceModule, ObservabilityModule],
   controllers: [PromotionCampaignsController, MlCatalogCampaignsController, MlCatalogListingCreationController],
   providers: [
     PromotionCampaignService,

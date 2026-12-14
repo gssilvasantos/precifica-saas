@@ -1,6 +1,16 @@
-import { BadRequestException, ConflictException, ForbiddenException, UnprocessableEntityException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  UnprocessableEntityException,
+  NotFoundException,
+} from '@nestjs/common';
 import { MlCatalogCampaignService } from './ml-catalog-campaign.service';
-import { MercadoLivreApiClient } from '../../marketplace-intelligence/infrastructure/providers/mercado-livre/mercado-livre-api.client';
+import {
+  MercadoLivreApiClient,
+  MercadoLivreAuthError,
+  MercadoLivrePolicyBlockedError,
+} from '../../marketplace-intelligence/infrastructure/providers/mercado-livre/mercado-livre-api.client';
 import { MercadoLivreConnectionService } from '../../marketplace-intelligence/application/mercado-livre-connection.service';
 
 // Batom Maria Clara (MLB7393870900) — números reais da gravação do Gui no
@@ -41,11 +51,17 @@ function build(overrides: { stock?: number; promotions?: unknown[]; taxThrows?: 
     fetchSellerShippingCost: jest.fn().mockResolvedValue(8.15),
     fetchSaleFeeAmount: jest.fn().mockImplementation((_c: string, price: number) => Promise.resolve(Math.round(price * 0.13 * 100) / 100)),
     joinItemPromotion: jest.fn().mockResolvedValue({ price: 55.9, originalPrice: 69.9 }),
+    fetchSellerItemIds: jest.fn().mockResolvedValue(['MLB1']),
+    fetchOrderSellerIdSample: jest.fn().mockResolvedValue(null),
+    fetchCatalogListingSummaries: jest.fn().mockResolvedValue([
+      { id: 'MLB1', title: 'Item 1', price: 10, status: 'active', availableQuantity: 1, isCatalogListing: true, catalogProductId: 'MLB999', skuCode: 'SKU-1' },
+    ]),
   } as unknown as jest.Mocked<MercadoLivreApiClient>;
 
   const connections = {
     getValidAccessToken: jest.fn().mockResolvedValue('token'),
     getSellerId: jest.fn().mockResolvedValue('123'),
+    forceRefreshAccessToken: jest.fn().mockResolvedValue('token-novo'),
   } as unknown as jest.Mocked<MercadoLivreConnectionService>;
 
   const catalog = {
@@ -57,8 +73,10 @@ function build(overrides: { stock?: number; promotions?: unknown[]; taxThrows?: 
       : jest.fn().mockResolvedValue({ effectiveRate: 0.073, incidence: 'POR_DENTRO' }),
   };
 
-  const service = new MlCatalogCampaignService(catalog as never, taxRates as never, client, connections);
-  return { service, client };
+  const alerts = { emitAlert: jest.fn() };
+
+  const service = new MlCatalogCampaignService(catalog as never, taxRates as never, client, connections, alerts);
+  return { service, client, connections, alerts };
 }
 
 describe('MlCatalogCampaignService.plan', () => {
@@ -222,5 +240,82 @@ describe('MlCatalogCampaignService.join', () => {
       UnprocessableEntityException,
     );
     expect(client.joinItemPromotion).not.toHaveBeenCalled();
+  });
+});
+
+// Incidente 14/12/2026 — ver MercadoLivreAuthError/MercadoLivrePolicyBlockedError
+// no client e fetchCatalogSummariesResilient neste service.
+describe('MlCatalogCampaignService.listCatalogItems', () => {
+  it('lista normalmente quando o multiget funciona de primeira', async () => {
+    const { service, client, connections } = build();
+
+    const result = await service.listCatalogItems('tenant-1', { offset: 0, limit: 10 });
+
+    expect(result.items).toHaveLength(1);
+    expect(client.fetchCatalogListingSummaries).toHaveBeenCalledTimes(1);
+    expect(connections.forceRefreshAccessToken).not.toHaveBeenCalled();
+  });
+
+  it('401 no multiget: força refresh do token e tenta UMA vez a mais, sem alertar', async () => {
+    const { service, client, connections, alerts } = build();
+    (client.fetchCatalogListingSummaries as jest.Mock)
+      .mockRejectedValueOnce(new MercadoLivreAuthError('multiget 401 (invalid_token) para o lote iniciando em MLB1'))
+      .mockResolvedValueOnce([
+        { id: 'MLB1', title: 'Item 1', price: 10, status: 'active', availableQuantity: 1, isCatalogListing: true, catalogProductId: 'MLB999', skuCode: 'SKU-1' },
+      ]);
+
+    const result = await service.listCatalogItems('tenant-1', { offset: 0, limit: 10 });
+
+    expect(result.items).toHaveLength(1);
+    expect(connections.forceRefreshAccessToken).toHaveBeenCalledWith('tenant-1');
+    expect(client.fetchCatalogListingSummaries).toHaveBeenCalledTimes(2);
+    expect(client.fetchCatalogListingSummaries).toHaveBeenNthCalledWith(2, ['MLB1'], 'token-novo');
+    expect(alerts.emitAlert).not.toHaveBeenCalled();
+  });
+
+  it('403 PolicyAgent no multiget: NÃO tenta de novo, alerta e devolve 503 com código estável', async () => {
+    const { service, client, connections, alerts } = build();
+    (client.fetchCatalogListingSummaries as jest.Mock).mockRejectedValueOnce(
+      new MercadoLivrePolicyBlockedError('multiget bloqueado por política do ML (lote iniciando em MLB1): PA_UNAUTHORIZED_RESULT_FROM_POLICIES'),
+    );
+
+    await expect(service.listCatalogItems('tenant-1', { offset: 0, limit: 10 })).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'ML_POLICY_BLOCKED' }),
+    });
+    expect(client.fetchCatalogListingSummaries).toHaveBeenCalledTimes(1);
+    expect(connections.forceRefreshAccessToken).not.toHaveBeenCalled();
+    expect(alerts.emitAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ source: 'MlCatalogCampaignService', severity: 'ERROR', context: expect.objectContaining({ tenantId: 'tenant-1' }) }),
+    );
+  });
+
+  it('401 e a retentativa com token novo falha de novo: alerta (regra de falha de integração sempre alertar) e propaga', async () => {
+    const { service, client, connections, alerts } = build();
+    (client.fetchCatalogListingSummaries as jest.Mock)
+      .mockRejectedValueOnce(new MercadoLivreAuthError('multiget 401 (invalid_token) para o lote iniciando em MLB1'))
+      .mockRejectedValueOnce(new MercadoLivrePolicyBlockedError('multiget bloqueado por política do ML (lote iniciando em MLB1): PA_UNAUTHORIZED_RESULT_FROM_POLICIES'));
+
+    await expect(service.listCatalogItems('tenant-1', { offset: 0, limit: 10 })).rejects.toBeInstanceOf(MercadoLivrePolicyBlockedError);
+
+    expect(connections.forceRefreshAccessToken).toHaveBeenCalledWith('tenant-1');
+    expect(client.fetchCatalogListingSummaries).toHaveBeenCalledTimes(2);
+    expect(alerts.emitAlert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: 'MlCatalogCampaignService',
+        severity: 'ERROR',
+        message: expect.stringContaining('mesmo após renovar o token'),
+        context: expect.objectContaining({ tenantId: 'tenant-1' }),
+      }),
+    );
+  });
+
+  it('erro genérico (ex.: HTTP 500) no multiget: propaga sem alertar nem tentar de novo', async () => {
+    const { service, client, connections, alerts } = build();
+    (client.fetchCatalogListingSummaries as jest.Mock).mockRejectedValueOnce(new Error('Mercado Livre /items (multiget) retornou HTTP 500'));
+
+    await expect(service.listCatalogItems('tenant-1', { offset: 0, limit: 10 })).rejects.toThrow('HTTP 500');
+
+    expect(connections.forceRefreshAccessToken).not.toHaveBeenCalled();
+    expect(alerts.emitAlert).not.toHaveBeenCalled();
   });
 });
